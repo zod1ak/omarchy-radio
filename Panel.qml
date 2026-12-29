@@ -3,6 +3,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Радио: a static list of Radio Record stations (built from
@@ -173,7 +174,7 @@ Panel {
   ]
 
   PersistentProperties {
-    id: state
+    id: radioState
     reloadableId: "worldradio-state"
     property int volume: root.defaultVolume
     property string stationUuid: ""
@@ -185,6 +186,7 @@ Panel {
     // other field above: survives a shell config reload, not a full
     // restart — see docs/expand-compact-view-research.md.
     property bool compactView: false
+    property bool useSystemTheme: false
     // Deep bass (mpv's `bass` audio filter, fixed gain, see CONTEXT.md for
     // why this isn't called "Bass boost") — a listener preference, same
     // persistence tier as compactView above, not reset per stream the way
@@ -211,7 +213,7 @@ Panel {
   // the previous station to switch to a new one. Killing an external process
   // is asynchronous, so that exit signal can land after the new station has
   // already started — without this guard, onExited's "really stopped" reset
-  // would clobber state.playing (disabling Stop/Pause) and cancel the new
+  // would clobber radioState.playing (disabling Stop/Pause) and cancel the new
   // station's socket reconnect, even though it's actively playing.
   property bool switchingStation: false
 
@@ -424,6 +426,7 @@ finally:
     } catch (e) { }
     root.favorites = parsed
     root.favoritesLoaded = true
+    root.resortStations()
   }
 
   function flushFavorites() {
@@ -564,7 +567,7 @@ finally:
   // Pure layout/sizing switch — never touches playback, filters, or the
   // loaded station list, so nothing here needs a reload.
   function toggleCompactView() {
-    state.compactView = !state.compactView
+    radioState.compactView = !radioState.compactView
   }
 
   // One-shot reorder of the current list, in place — no fetch involved.
@@ -650,10 +653,10 @@ finally:
   // too, so widening this beats re-deriving them from a bare uuid/name/url.
   function playStation(row) {
     if (!row || !/^https?:\/\//i.test(row.playUrl)) return
-    state.stationUuid = row.uuid
-    state.stationName = row.name
-    state.stationUrl = row.playUrl
-    state.playing = true
+    radioState.stationUuid = row.uuid
+    radioState.stationName = row.name
+    radioState.stationUrl = row.playUrl
+    radioState.playing = true
     root.resetPlaybackDisplay()
     root.cancelSleepTimer()
     root.recordHistory(row)
@@ -675,7 +678,7 @@ finally:
     if (stationsModel.count === 0) return
     var idx = -1
     for (var i = 0; i < stationsModel.count; i++) {
-      if (stationsModel.get(i).uuid === state.stationUuid) { idx = i; break }
+      if (stationsModel.get(i).uuid === radioState.stationUuid) { idx = i; break }
     }
     var nextIdx = idx === -1 ? 0 : (idx + delta + stationsModel.count) % stationsModel.count
     root.playStation(stationsModel.get(nextIdx))
@@ -683,7 +686,7 @@ finally:
   }
 
   function togglePause() {
-    if (!state.playing || !ipcSocket.connected) return
+    if (!radioState.playing || !ipcSocket.connected) return
     root.paused = !root.paused
     ipcSocket.write(JSON.stringify({ command: ["set_property", "pause", root.paused] }) + "\n")
     ipcSocket.flush()
@@ -697,9 +700,9 @@ finally:
   // connection, the same way loudnorm already is, so the preference
   // survives a station change without needing to be reapplied here again.
   function toggleDeepBass() {
-    state.deepBassEnabled = !state.deepBassEnabled
+    radioState.deepBassEnabled = !radioState.deepBassEnabled
     if (ipcSocket.connected) {
-      ipcSocket.write(JSON.stringify({ command: ["af", state.deepBassEnabled ? "add" : "remove", root.deepBassFilter] }) + "\n")
+      ipcSocket.write(JSON.stringify({ command: ["af", radioState.deepBassEnabled ? "add" : "remove", root.deepBassFilter] }) + "\n")
       ipcSocket.flush()
     }
   }
@@ -712,7 +715,7 @@ finally:
     ipcRetryTimer.stop()
     mpvProc.running = false
     ipcSocket.connected = false
-    state.playing = false
+    radioState.playing = false
     root.resetPlaybackDisplay()
     root.cancelSleepTimer()
   }
@@ -732,8 +735,8 @@ finally:
       // covers both the initial seed and instant live updates — confirmed
       // against mpv's own client.h: "You always get an initial change
       // notification."
-      root.nowPlayingTitle = String(msg.data["icy-title"] || "")
-      root.nowPlayingGenre = String(msg.data["icy-genre"] || "")
+      root.nowPlayingTitle = String(msg.data["icy-title"] || "").slice(0,320)
+      root.nowPlayingGenre = String(msg.data["icy-genre"] || "").slice(0,96)
     } else if (msg.id === root.pauseObserveId && typeof msg.data === "boolean") {
       // Keeps the Pause/Resume label correct even when playback was toggled
       // from a hardware media key or another MPRIS controller, not this panel.
@@ -755,10 +758,10 @@ finally:
   Process {
     id: notifyProc
     // "--" ends option parsing (confirmed live against this machine's
-    // notify-send) — state.stationName is untrusted, API-sourced text;
+    // notify-send) — radioState.stationName is untrusted, API-sourced text;
     // without it, a station name starting with "-" could be parsed as a
     // notify-send flag instead of displayed as the notification body.
-    command: ["notify-send", "-a", "Радио", "-i", "audio-x-generic", "-t", "3000", "--", "Сейчас играет", state.stationName]
+    command: ["notify-send", "-a", strings.t("radio"), "-i", "audio-x-generic", "-t", "3000", "--", strings.t("playing"), root.safeLabel(radioState.stationName)]
   }
 
   // Fired only for station changes the listener didn't directly click
@@ -775,7 +778,7 @@ finally:
     id: mpvProc
     command: ["mpv", "--no-video", "--idle=yes", "--really-quiet",
       "--input-ipc-server=" + root.ipcSocketPath,
-      "--volume=" + Math.max(0, Math.min(root.volumeCeiling, state.volume)), state.stationUrl]
+      "--volume=" + Math.max(0, Math.min(root.volumeCeiling, radioState.volume)), radioState.stationUrl]
     onExited: function(code, status) {
       if (root.switchingStation) {
         // Expected: playStation() killed this instance to start the next
@@ -786,7 +789,7 @@ finally:
       }
       ipcRetryTimer.stop()
       ipcSocket.connected = false
-      state.playing = false
+      radioState.playing = false
       root.resetPlaybackDisplay()
       root.cancelSleepTimer()
     }
@@ -838,7 +841,7 @@ finally:
         // playStation()) with no filters carried over, so a standing Deep
         // bass preference needs re-applying on every new connection too —
         // unlike loudnorm above, only when the listener actually has it on.
-        if (state.deepBassEnabled) {
+        if (radioState.deepBassEnabled) {
           write(JSON.stringify({ command: ["af", "add", root.deepBassFilter] }) + "\n")
         }
         // Registered once per connection. mpv sends an immediate
@@ -858,23 +861,176 @@ finally:
     }
   }
 
+  readonly property bool systemPalette: radioState.useSystemTheme
+  readonly property color ink: systemPalette ? Commons.Color.background : "#090b09"
+  readonly property color paper: systemPalette ? Commons.Color.foreground : "#f1f3eb"
+  readonly property color lime: systemPalette ? Commons.Color.accent : "#c0ff00"
+  readonly property color cyan: systemPalette ? Commons.Color.accent : "#54eeff"
+  readonly property color orange: systemPalette ? Commons.Color.urgent : "#ff7152"
+  readonly property color muted: systemPalette ? Qt.tint(ink,Qt.alpha(paper,0.78)) : "#a6ada5"
+  readonly property color lineColor: systemPalette ? Qt.tint(ink,Qt.alpha(paper,0.24)) : "#30352f"
+  readonly property color hoverFill: systemPalette ? Qt.tint(ink,Qt.alpha(paper,0.14)) : "#22281f"
+  readonly property color stripe: systemPalette ? Qt.tint(ink,Qt.alpha(paper,0.045)) : "#111410"
+  readonly property color accentText: readable(lime)
+  function readable(fill) {
+    if (!systemPalette) return ink
+    function linear(x) { return x<=0.04045 ? x/12.92 : Math.pow((x+0.055)/1.055,2.4) }
+    return 0.2126*linear(fill.r)+0.7152*linear(fill.g)+0.0722*linear(fill.b)>0.179 ? "#090909" : "#ffffff"
+  }
+  function togglePalette() {
+    radioState.useSystemTheme = !radioState.useSystemTheme
+    keyCatcher.forceActiveFocus()
+  }
+  readonly property bool compact: radioState.compactView
+  readonly property bool live: radioState.playing && !root.paused && !root.buffering
+  readonly property string statusLabel: !radioState.playing ? strings.t("idle")
+    : root.paused ? strings.t("paused")
+    : root.buffering ? strings.t("buffer").arg(Math.round(root.bufferingPercent))
+    : strings.t("live")
+  readonly property color statusInk: root.live ? root.lime : radioState.playing ? root.orange : root.muted
+  Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  function safeLabel(value) {
+    return String(value || "").slice(0, 256).replace(/</g,"‹").replace(/>/g,"›").replace(/[\x00-\x1f]/g," ")
+  }
+  function transport() {
+    if (radioState.playing) { root.togglePause(); return }
+    for (let i=0; i<stationsModel.count; i++) {
+      const station = stationsModel.get(i)
+      if (station.uuid === radioState.stationUuid) { root.playStation(station); return }
+    }
+    if (stationsModel.count) root.playStation(stationsModel.get(0))
+  }
+  function adjustVolume(v) {
+    radioState.volume = Math.max(0,Math.min(root.volumeCeiling,Math.round(v)))
+    if (ipcSocket.connected) {
+      ipcSocket.write(JSON.stringify({command: ["set_property","volume",radioState.volume]}) + "\n")
+      ipcSocket.flush()
+    }
+  }
+  component Readout: Text {
+    textFormat: Text.PlainText
+    color: root.paper
+    font.family: "monospace"
+    font.pixelSize: Style.space(12)
+    verticalAlignment: Text.AlignVCenter
+    elide: Text.ElideRight
+  }
+  component Pad: Rectangle {
+    id: pad
+    signal clicked()
+    required property string label
+    property string hint: ""
+    property color tint: root.paper
+    property bool lit: false
+    property bool glyph: false
+    property bool flat: false
+    readonly property bool inverted: lit || touch.containsMouse
+    height: Style.space(28)
+    color: inverted ? tint : flat ? "transparent" : root.ink
+    border.color: flat || inverted ? color : root.lineColor
+    opacity: enabled ? 1 : 0.4
+    Readout {
+      anchors.fill: parent
+      horizontalAlignment: Text.AlignHCenter
+      text: pad.label
+      color: pad.inverted ? root.readable(pad.tint) : pad.tint
+      font.bold: !pad.glyph
+      font.pixelSize: Style.space(pad.glyph ? 18 : 11)
+      font.family: pad.glyph ? Style.font.family : "monospace"
+    }
+    ToolTip.visible: touch.containsMouse && hint.length>0
+    ToolTip.delay: 450
+    ToolTip.text: root.safeLabel(hint)
+    MouseArea {
+      id: touch
+      anchors.fill: parent
+      cursorShape: Qt.PointingHandCursor
+      hoverEnabled: true
+      onClicked: pad.clicked()
+    }
+  }
+  component Collection: Column {
+    id: collection
+    required property bool starred
+    width: parent.width
+    spacing: Style.space(4)
+    Rectangle {
+      width: parent.width; height: 1
+      color: root.lineColor
+    }
+    Item {
+      width: parent.width; height: Style.space(23)
+      Readout {
+        anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+        text: collection.starred ? "02 / "+strings.t("favorites") : "03 / "+strings.t("recent")
+        color: collection.starred ? root.lime : root.cyan
+        font.bold: true
+      }
+      Readout {
+        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+        text: String(saved.count).padStart(2,"0")
+        color: root.muted
+      }
+    }
+    Readout {
+      width: parent.width; height: Style.space(26)
+      visible: !saved.count; color: root.muted
+      text: collection.starred ? strings.t("add") : strings.t("empty")
+    }
+    ListView {
+      id: saved
+      width: parent.width
+      height: Math.min(count, collection.starred ? root.favoritesVisibleRows : root.historyVisibleRows)*Style.space(25)
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      model: collection.starred ? favoritesModel : root.history
+      delegate: Rectangle {
+        id: savedRow
+        required property int index
+        readonly property var station: collection.starred ? favoritesModel.get(index) : root.history[index]
+        width: saved.width; height: Style.space(25)
+        color: choose.containsMouse ? root.hoverFill : "transparent"
+        MouseArea {
+          id: choose
+          anchors.fill: parent; hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.playStation(savedRow.station)
+        }
+        Readout {
+          anchors.left: parent.left; anchors.right: remove.left
+          anchors.verticalCenter: parent.verticalCenter
+          text: savedRow.station?.name ?? ""
+          color: radioState.playing && savedRow.station?.uuid===radioState.stationUuid ? root.lime : root.paper
+        }
+        Pad {
+          id: remove
+          anchors.right: parent.right; height: parent.height
+          width: collection.starred ? Style.space(25) : 0
+          visible: collection.starred
+          flat: true; label: "★"; tint: root.lime
+          hint: strings.t("remove")
+          onClicked: root.toggleFavorite(savedRow.station)
+        }
+      }
+    }
+  }
+
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
-
   BarIconButton {
     id: button
     anchors.fill: parent
     bar: root.bar
     text: "󰐹"
-    active: state.playing
-    tooltipText: state.playing
-      ? ("Играет: " + state.stationName + (root.buffering
-          ? (" — Буферизация… " + root.bufferingPercent + "%")
-          : (root.nowPlayingCaption() ? " — " + root.nowPlayingCaption() : "")))
-      : "Радио"
+    active: radioState.playing
+    activeColor: root.statusInk
+    tooltipText: radioState.playing
+      ? root.safeLabel(root.statusLabel+" / "+radioState.stationName+(root.nowPlayingCaption() ? " — "+root.nowPlayingCaption() : ""))
+      : strings.t("radio")
     onPressed: function(b) {
-      if (b === Qt.RightButton) root.stopPlayback()
-      else if (b === Qt.MiddleButton) root.togglePause()
+      if (b===Qt.RightButton) root.stopPlayback()
+      else if (b===Qt.MiddleButton) root.togglePause()
       else root.toggle()
     }
   }
@@ -886,647 +1042,301 @@ finally:
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    // Two panes side by side: a fixed-width left column for the pickers,
-    // and a right pane that gets whatever's left for the station list — so
-    // the list isn't squeezed into whatever's left below a tall stack of
-    // controls. Compact drops the right pane and most of the left column,
-    // so it gets its own, much narrower width instead: the fixed 320px
-    // column plus the card's real horizontal insets on both sides (border
-    // + popup padding, ~16px each at default theme settings — confirmed
-    // against KeyboardPanel/BorderSurface's own contentLeftInset/
-    // contentRightInset, not guessed), so the column doesn't crowd the
-    // card's border. See docs/expand-compact-view-research.md.
-    contentWidth: panel.fittedContentWidth(state.compactView ? Style.space(352) : Style.space(780))
-    // Expand: a deliberately oversized desired height clamps to
-    // availableCardHeight inside fittedContentHeight — i.e. the panel
-    // always grows to fill the screen down to the bar/margins, so the
-    // station list below gets all the leftover room instead of a small
-    // fixed-height peephole.
-    // Compact: no station list to fill room for, so — like every other
-    // Omarchy shell panel — the real content column's own implicitHeight
-    // is passed instead, and the panel shrinks to fit it.
-    contentHeight: panel.fittedContentHeight(state.compactView ? leftColumnContent.implicitHeight : Style.space(640))
+    padding: 0
+    borderSpec: Border.flat(root.lineColor,1)
+    contentWidth: panel.fittedContentWidth(Style.space(root.compact ? 354 : 770))
+    contentHeight: panel.fittedContentHeight(root.compact ? topStrip.height + controls.implicitHeight : Style.space(597))
 
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
+      blocked: nameField.activeFocus || sleepOptions.visible
+      onTextKey: function(text, modifiers) {
+        if (!(modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) && /^[tTеЕ]$/.test(text))
+          root.togglePalette()
+      }
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
-
-      Item {
+      Rectangle {
+        id: deck
         anchors.fill: parent
-
-        // Scrolls independently of the station list on the right (which
-        // already scrolls via its own ListView) — the column has grown
-        // past what fits on screen as pickers were added over time, and
-        // without this, content past the visible edge (e.g. the language
-        // filter) is simply unreachable rather than clipped or scrollable.
-        // Matches the shell's own audio panel's shape (a PanelSlider inside
-        // a scrollable settings column): ScrollView with a Binding gating
-        // interactivity by actual overflow, plus a scrollbar that only
-        // appears when there's something to scroll, rather than an ad hoc
-        // Flickable.
-        ScrollView {
-          id: leftColumn
-          width: Style.space(320)
-          anchors.left: parent.left
-          anchors.top: parent.top
-          anchors.bottom: parent.bottom
-          clip: true
-          ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-          ScrollBar.vertical.policy: leftColumnContent.implicitHeight > height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
-
-          // The audio panel's own PanelSliders don't guard against this,
-          // but its consequence turned out worse than a cut-short drag:
-          // PanelSlider's `dragging` flag has no onCanceled, only
-          // onReleased, so a grab stolen mid-drag by this ScrollView's
-          // Flickable leaves `dragging` stuck true permanently — its knob
-          // then never reflects `state.volume` again (onValueChanged only
-          // updates the visible position `if (!dragging)`), not just a
-          // one-off interrupted gesture. Unlike PanelSlider.qml itself
-          // (a shared qs.Ui component, not this plugin's to change),
-          // suppressing this container's interactivity for the duration
-          // of a drag is entirely within this file, so there's no reason
-          // to accept the same latent risk here once it's understood.
-          Binding {
-            target: leftColumn.contentItem
-            property: "interactive"
-            value: leftColumnContent.implicitHeight > leftColumn.height && !volumeSlider.dragging
-          }
-
-          Column {
-            id: leftColumnContent
-            width: leftColumn.availableWidth
-            spacing: Style.space(12)
-
-            // ---------- Now playing hero ----------
-            Item {
-              width: parent.width
-              implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight)
-
-              Text {
-                id: heroIcon
-                text: "󰐹"
-                color: root.bar.foreground
-                font.family: root.bar.fontFamily
-                font.pixelSize: Style.font.display
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-              }
-
-              // Always reachable in both modes, unlike every other control
-              // in this column — it's the only way back to Expand once
-              // Compact has hidden everything else.
-              Text {
-                id: modeToggle
-                text: state.compactView ? "Развернуть" : "Свернуть"
-                color: Qt.darker(root.bar.foreground, 1.4)
-                font.family: root.bar.fontFamily
-                font.pixelSize: Style.font.caption
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-
-                MouseArea {
-                  anchors.fill: parent
-                  anchors.margins: -Style.space(6)
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.toggleCompactView()
-                }
-              }
-
-              Column {
-                id: heroLabels
-                anchors.left: heroIcon.right
-                anchors.leftMargin: Style.space(14)
-                anchors.right: modeToggle.left
-                anchors.rightMargin: Style.space(10)
+        color: root.ink
+        clip: true
+        readonly property int inset: Style.space(13)
+        Rectangle {
+          id: topStrip
+          width: parent.width; height: Style.space(40)
+          color: root.paper
+          Rectangle {
+            id: brand
+            width: Style.space(146); height: parent.height
+            color: root.lime
+            Row {
+              anchors.centerIn: parent
+              spacing: Style.space(9)
+              Row {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: Style.space(2)
-
-                Text {
-                  text: "Радио"
-                  color: root.bar.foreground
-                  font.family: root.bar.fontFamily
-                  font.pixelSize: Style.font.title
-                  font.bold: true
-                  elide: Text.ElideRight
-                  width: parent.width
+                Repeater {
+                  model: [8,17,26,12,19,7]
+                  Rectangle {
+                    required property int modelData
+                    width: Style.space(3); height: Style.space(modelData)
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: root.accentText
+                  }
                 }
-
-                Text {
-                  text: state.playing ? state.stationName : "Не играет"
-                  color: Qt.darker(root.bar.foreground, 1.4)
-                  font.family: root.bar.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  elide: Text.ElideRight
-                  width: parent.width
-                }
-
-                Text {
-                  visible: root.buffering || root.nowPlayingCaption() !== ""
-                  text: root.buffering
-                    ? ("Buffering… " + root.bufferingPercent + "%")
-                    : root.nowPlayingCaption()
-                  color: Qt.darker(root.bar.foreground, 1.4)
-                  font.family: root.bar.fontFamily
-                  font.pixelSize: Style.font.caption
-                  elide: Text.ElideRight
-                  width: parent.width
+              }
+              Readout {
+                text: "RADIO"; color: root.accentText
+                font.family: "sans-serif"; font.weight: Font.Black
+                font.pixelSize: Style.space(27); font.letterSpacing: -Style.space(1)
+              }
+            }
+          }
+          Row {
+            visible: !root.compact && topStrip.width>Style.space(580)
+            anchors.left: brand.right; anchors.leftMargin: deck.inset; anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(4)
+            Repeater {
+              model: 4
+              Rectangle { width: Style.space(4); height: Style.space(18); rotation: 23; color: root.ink }
+            }
+            Readout {
+              visible: !root.compact; leftPadding: Style.space(10)
+              text: "RX / RADIO RECORD"; color: root.ink; font.bold: true
+            }
+          }
+          Row {
+            visible: !root.compact && topStrip.width>Style.space(680)
+            anchors.right: paletteKey.left; anchors.rightMargin: deck.inset
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(2)
+            Repeater {
+              model: [1,3,2,1,1,5,3,1,4,1,2,1,1,4,3,1,5,2,1,1,2,3,1]
+              Rectangle {
+                required property int modelData
+                width: Style.space(modelData); height: Style.space(17); color: root.ink
+              }
+            }
+          }
+          Pad {
+            id: paletteKey
+            width: Style.space(root.compact ? 66 : 88); height: Style.space(24)
+            anchors.right: modeToggle.left; anchors.rightMargin: Style.space(6)
+            anchors.verticalCenter: parent.verticalCenter
+            label: strings.t("theme")
+            hint: root.systemPalette ? strings.t("useAcid") : strings.t("useSystem")
+            tint: root.lime
+            lit: root.systemPalette
+            onClicked: root.togglePalette()
+          }
+          Pad {
+            id: modeToggle
+            width: Style.space(114); height: Style.space(24)
+            anchors.right: parent.right; anchors.rightMargin: deck.inset
+            anchors.verticalCenter: parent.verticalCenter
+            label: root.compact ? strings.t("expand") : strings.t("compact")
+            tint: root.lime
+            onClicked: { keyCatcher.forceActiveFocus(); root.toggleCompactView() }
+          }
+        }
+        ScrollView {
+          id: left
+          anchors.left: parent.left; anchors.top: topStrip.bottom; anchors.bottom: parent.bottom
+          width: root.compact ? parent.width : Math.min(Style.space(344),parent.width*0.48)
+          clip: true
+          ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+          ScrollBar.vertical.policy: ScrollBar.AsNeeded
+          Binding {
+            target: left.contentItem
+            property: "interactive"
+            value: controls.implicitHeight>left.height && !volumeSlider.dragging
+          }
+          Column {
+            id: controls
+            width: left.availableWidth
+            leftPadding: deck.inset; rightPadding: deck.inset
+            topPadding: deck.inset; bottomPadding: deck.inset
+            spacing: Style.space(10)
+            readonly property int inner: width-2*deck.inset
+            Item {
+              width: controls.inner; height: Style.space(18)
+              Readout {
+                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                text: "01 / "+root.statusLabel
+                font.bold: true; color: root.statusInk
+              }
+              Readout {
+                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                color: root.cyan; text: "AAC / 96 kbps"; font.pixelSize: Style.space(11)
+              }
+            }
+            Column {
+              width: controls.inner
+              spacing: Style.space(2)
+              Readout {
+                width: parent.width
+                text: radioState.stationName || "Radio Record"
+                font.family: "sans-serif"; font.weight: Font.Black
+                font.pixelSize: Style.space(27); font.letterSpacing: -0.8
+                minimumPixelSize: Style.space(16); fontSizeMode: Text.HorizontalFit
+              }
+              Readout {
+                width: parent.width; color: root.muted
+                text: root.nowPlayingCaption() || (radioState.playing ? strings.t("stream") : strings.t("ready"))
+              }
+            }
+            Row {
+              width: controls.inner
+              spacing: Style.space(5)
+              Repeater {
+                model: 5
+                Pad {
+                  required property int index
+                  width: (parent.width-4*parent.spacing)/5; height: Style.space(35)
+                  glyph: true
+                  label: ["󰒮",(!radioState.playing || root.paused) ? "󰐊" : "󰏤","󰒭","󰓛","󰒟"][index]
+                  hint: [strings.t("prev"),radioState.playing && !root.paused ? strings.t("pause") : strings.t("play"),strings.t("next"),strings.t("stop"),strings.t("random")][index]
+                  tint: index===1 ? root.lime : index===3 ? root.orange : root.paper
+                  lit: index===1
+                  enabled: index===4 || (index===3 ? radioState.playing : (index===1 && radioState.playing) || stationsModel.count>0)
+                  onClicked: {
+                    if (index===1) root.transport()
+                    else if (index===3) root.stopPlayback()
+                    else if (index===4) root.surpriseMe()
+                    else root.playRelativeStation(index===0 ? -1 : 1)
+                  }
                 }
               }
             }
-
-            // ---------- Tuning dial: previous / pause / next / stop / surprise ----------
-            // Icon-only, content-sized, borderless-at-rest — matches
-            // Omarchy's own media-transport widget
-            // (plugins/services/media/BarWidget.qml), reusing the identical
-            // prev/next glyphs plus its play/pause glyphs (unused elsewhere
-            // in this file until now) and its "primary action is slightly
-            // larger" treatment for Pause/Resume. Once grew to ten buttons
-            // (Sleep timer, Shuffle, and Recently added all landed here
-            // over time) and silently overflowed this column's width —
-            // Recently added's removal brought it back down to nine,
-            // fitting comfortably in one Row again. See
-            // docs/compact-transport-buttons-research.md for the original
-            // shape, and git history on this comment for the overflow
-            // detour if a similar growth spurt happens again.
-            //
-            // Left-anchored, not centered: leftColumn's vertical ScrollBar
-            // is an overlay pinned to this column's true right edge
-            // (confirmed by reading the installed Qt Quick Controls Basic
-            // style's ScrollView.qml/ScrollBar.qml — never subtracted from
-            // available width on its own), so the row's rightmost button
-            // could still end up under it when scrolling is active. For a
-            // *centered* row, reserving margin by narrowing the container
-            // only helps the right edge by giving up an equal amount on
-            // the left — a real risk given this row's own left-most
-            // buttons (Previous, Play/Pause) have never had much slack to
-            // spare either. Left-anchoring sidesteps that trade-off
-            // entirely: the left edge stays exactly where it already
-            // safely was, and every bit of the row's natural slack shifts
-            // to the right edge instead of being split, directly
-            // improving clearance on the side that actually needs it.
+            Item {
+              width: controls.inner; height: Style.space(24)
+              Readout {
+                id: volumeText
+                width: Style.space(45)
+                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                text: radioState.volume+"%"
+                color: radioState.volume>100 ? root.orange : root.cyan
+                font.bold: true
+              }
+              PanelSlider {
+                id: volumeSlider
+                anchors.left: volumeText.right; anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                bar: root.bar
+                minimum: 0; maximum: root.volumeCeiling; step: 1
+                integer: true; value: radioState.volume
+                trackHeight: Style.space(10); knobSize: Style.space(13)
+                trackColor: root.lineColor; fillColor: volumeText.color
+                knobColor: root.paper; tickColor: root.ink; tickCount: 32
+                onMoved: function(v) { root.adjustVolume(v) }
+              }
+            }
             Row {
-              anchors.left: parent.left
-              spacing: Style.space(6)
-
-              Button {
-                anchors.verticalCenter: parent.verticalCenter
-                iconText: "󰒮"
-                tooltipText: "Предыдущая станция"
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                horizontalPadding: Style.spacing.controlPaddingX
-                verticalPadding: Style.spacing.controlPaddingY
-                enabled: stationsModel.count > 0
-                opacity: enabled ? 1.0 : 0.4
-                onClicked: root.playRelativeStation(-1)
+              width: controls.inner; spacing: Style.space(5)
+              readonly property real unit: (width-(root.compact ? 1 : 2)*spacing)/(root.compact ? 2 : 3)
+              Pad {
+                width: parent.unit
+                label: "BASS +"; hint: strings.t("bass")
+                tint: root.cyan; lit: radioState.deepBassEnabled
+                onClicked: root.toggleDeepBass()
               }
-
-              Button {
-                anchors.verticalCenter: parent.verticalCenter
-                iconText: root.paused ? "󰐊" : "󰏤"
-                tooltipText: root.paused ? "Продолжить" : "Пауза"
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                horizontalPadding: Style.spacing.controlPaddingX
-                verticalPadding: Style.spacing.controlPaddingY
-                enabled: state.playing
-                opacity: enabled ? 1.0 : 0.4
-                onClicked: root.togglePause()
-              }
-
-              Button {
-                anchors.verticalCenter: parent.verticalCenter
-                iconText: "󰒭"
-                tooltipText: "Следующая станция"
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                horizontalPadding: Style.spacing.controlPaddingX
-                verticalPadding: Style.spacing.controlPaddingY
-                enabled: stationsModel.count > 0
-                opacity: enabled ? 1.0 : 0.4
-                onClicked: root.playRelativeStation(1)
-              }
-
-              Button {
-                anchors.verticalCenter: parent.verticalCenter
-                iconText: "󰓛"
-                tooltipText: "Стоп"
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                horizontalPadding: Style.spacing.controlPaddingX
-                verticalPadding: Style.spacing.controlPaddingY
-                enabled: state.playing
-                opacity: enabled ? 1.0 : 0.4
-                onClicked: root.stopPlayback()
-              }
-
-              // A playback control like Stop, not a browsing feature, so —
-              // unlike Shuffle below — it stays visible in Compact mode too.
-              Button {
-                id: sleepTimerButton
-                anchors.verticalCenter: parent.verticalCenter
-                iconText: "💤"
-                tooltipText: root.sleepTimerOption === "off"
-                  ? "Таймер сна"
-                  : "Таймер сна: " + root.sleepTimerOption + " мин"
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                horizontalPadding: Style.spacing.controlPaddingX
-                verticalPadding: Style.spacing.controlPaddingY
-                active: root.sleepTimerOption !== "off"
-                onClicked: sleepTimerPopup.opened ? sleepTimerPopup.close() : sleepTimerPopup.open()
-
+              Pad {
+                id: timerKey
+                width: parent.unit
+                label: root.sleepTimerOption==="off" ? strings.t("sleep") : strings.t("minutes").arg(root.sleepTimerOption)
+                tint: root.lime; lit: root.sleepTimerOption!=="off"
+                onClicked: sleepOptions.visible ? sleepOptions.close() : sleepOptions.open()
                 Popup {
-                  id: sleepTimerPopup
-                  parent: sleepTimerButton
-                  x: 0
-                  y: sleepTimerButton.height + Style.spacing.xxs
-                  width: Style.space(110)
-                  padding: Style.spacing.hairline
+                  id: sleepOptions
+                  y: -height-Style.space(4); width: timerKey.width; padding: 1
                   focus: true
                   closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-
-                  background: BorderSurface {
-                    color: Color.popups.background
-                    borderSpec: Border.flat(Color.popups.border, Style.normalBorderWidth)
-                    radius: Style.cornerRadius
-                  }
-
+                  background: Rectangle { color: root.lime }
                   contentItem: Column {
-                    id: sleepTimerColumn
-                    width: sleepTimerPopup.width - Style.spacing.hairline * 2
-                    spacing: Style.spacing.labelGap
-
                     Repeater {
-                      model: [
-                        { value: "off", label: "Выкл" },
-                        { value: "15", label: "15 мин" },
-                        { value: "30", label: "30 мин" },
-                        { value: "60", label: "60 мин" }
-                      ]
-                      delegate: Rectangle {
-                        required property var modelData
-                        width: sleepTimerColumn.width
-                        height: Style.spacing.popupRowHeight
-                        color: modelData.value === root.sleepTimerOption
-                          ? Style.hoverFillFor(root.bar.foreground, Color.accent)
-                          : "transparent"
-
-                        Text {
-                          anchors.left: parent.left
-                          anchors.right: parent.right
-                          anchors.verticalCenter: parent.verticalCenter
-                          anchors.leftMargin: Style.spacing.controlPaddingX
-                          anchors.rightMargin: Style.spacing.controlPaddingX
-                          text: modelData.label
-                          color: modelData.value === root.sleepTimerOption
-                            ? Style.hoverStateColor(root.bar.foreground, Color.accent)
-                            : root.bar.foreground
-                          font.family: root.bar.fontFamily
-                          font.pixelSize: Style.font.body
-                        }
-
-                        MouseArea {
-                          anchors.fill: parent
-                          hoverEnabled: true
-                          cursorShape: Qt.PointingHandCursor
-                          onClicked: {
-                            root.setSleepTimer(modelData.value)
-                            sleepTimerPopup.close()
-                          }
-                        }
+                      model: ["off","15","30","60"]
+                      Pad {
+                        required property string modelData
+                        width: sleepOptions.availableWidth
+                        label: modelData==="off" ? strings.t("off") : strings.t("minutes").arg(modelData)
+                        lit: root.sleepTimerOption===modelData; tint: root.lime
+                        onClicked: { root.setSleepTimer(modelData); sleepOptions.close() }
                       }
                     }
                   }
                 }
               }
-
-              Button {
-                anchors.verticalCenter: parent.verticalCenter
-                iconText: "🎲"
-                tooltipText: "Случайная станция"
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                horizontalPadding: Style.spacing.controlPaddingX
-                verticalPadding: Style.spacing.controlPaddingY
-                onClicked: root.surpriseMe()
-              }
-
-              // Hidden individually (not as a group) — safe here because
-              // this Row always has the always-visible buttons above as
-              // siblings, so it's never entirely empty in Compact mode.
-              Button {
-                anchors.verticalCenter: parent.verticalCenter
-                visible: !state.compactView
-                iconText: "🔀"
-                tooltipText: "Перемешать"
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                horizontalPadding: Style.spacing.controlPaddingX
-                verticalPadding: Style.spacing.controlPaddingY
-                enabled: stationsModel.count > 0
-                opacity: enabled ? 1.0 : 0.4
+              Pad {
+                width: parent.unit
+                visible: !root.compact
+                label: strings.t("shuffle")
+                enabled: stationsModel.count>0
                 onClicked: root.shuffleStations()
               }
             }
-
-            // Deep bass sits alongside the volume slider (not the Surprise/
-            // Shuffle row above) since it's an audio control, not
-            // a browsing action — same reasoning as the sleep timer, and
-            // likewise visible in both Compact and Expand.
-            Row {
-              id: volumeRow
-              width: parent.width
-              spacing: Style.space(8)
-
-              PanelSlider {
-                id: volumeSlider
-                width: parent.width - deepBassButton.width - volumeRow.spacing
-                bar: root.bar
-                minimum: 0
-                maximum: root.volumeCeiling
-                step: 1
-                integer: true
-                value: state.volume
-                // PanelSlider only exposes a single solid fillColor (no
-                // built-in two-tone/split fill), so a boosted-past-100%
-                // state is signaled by switching the whole fill to
-                // Color.urgent rather than forking the shared component to
-                // paint just the boosted portion differently.
-                fillColor: state.volume > 100 ? Color.urgent : (root.bar ? root.bar.foreground : Color.foreground)
-                onMoved: function(v) {
-                  state.volume = v
-                  if (ipcSocket.connected) {
-                    ipcSocket.write(JSON.stringify({ command: ["set_property", "volume", v] }) + "\n")
-                    ipcSocket.flush()
-                  }
-                }
-              }
-
-              Button {
-                id: deepBassButton
-                anchors.verticalCenter: parent.verticalCenter
-                iconText: "🎧"
-                tooltipText: state.deepBassEnabled ? "Низкие: вкл" : "Усиление низких"
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                horizontalPadding: Style.spacing.controlPaddingX
-                verticalPadding: Style.spacing.controlPaddingY
-                active: state.deepBassEnabled
-                onClicked: root.toggleDeepBass()
-              }
-            }
-
-            // ---------- Expand-only: search and history ----------
-            // Same visible:false hide as the sort group above.
-            Column {
-              width: parent.width
-              spacing: Style.space(12)
-              visible: !state.compactView
-
-              // Own section, Expand-only, collapses entirely (separator
-              // included) until the first play — a listener who's never
-              // played anything has nothing to show here yet.
-              Column {
-                width: parent.width
-                spacing: Style.space(4)
-                visible: favoritesModel.count > 0
-
-                PanelSeparator { foreground: root.bar.foreground }
-                PanelSectionHeader { text: "ИЗБРАННОЕ"; foreground: root.bar.foreground }
-
-                // Fixed height, capped at favoritesVisibleRows — scrolls
-                // internally past that (same clip-and-flick shape as the
-                // main station list).
-                ListView {
-                  id: favoritesList
-                  width: parent.width
-                  height: Math.min(count, root.favoritesVisibleRows) * (Style.space(28) + spacing) - spacing
-                  clip: true
-                  spacing: Style.space(2)
-                  boundsBehavior: Flickable.StopAtBounds
-                  model: favoritesModel
-
-                  delegate: Rectangle {
-                    id: favRow
-                    required property var modelData
-                    width: favoritesList.width
-                    height: Style.space(28)
-                    radius: Style.cornerRadius
-                    color: favMouse.containsMouse
-                      ? Style.hoverFillFor(root.bar.foreground, Color.accent)
-                      : "transparent"
-
-                    Text {
-                      anchors.left: parent.left
-                      anchors.right: favStar.left
-                      anchors.verticalCenter: parent.verticalCenter
-                      anchors.leftMargin: Style.space(6)
-                      text: favRow.modelData.name
-                      color: root.bar.foreground
-                      font.family: root.bar.fontFamily
-                      font.pixelSize: Style.font.bodySmall
-                      elide: Text.ElideRight
-                    }
-
-                    // Click the star in the section to unfavorite — the
-                    // row itself plays the station.
-                    Text {
-                      id: favStar
-                      text: "󰓎"
-                      color: Color.accent
-                      font.family: root.bar.fontFamily
-                      font.pixelSize: Style.font.caption
-                      anchors.right: parent.right
-                      anchors.rightMargin: Style.space(6)
-                      anchors.verticalCenter: parent.verticalCenter
-
-                      MouseArea {
-                        anchors.fill: parent
-                        anchors.margins: -Style.space(6)
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.toggleFavorite(favRow.modelData)
-                      }
-                    }
-
-                    MouseArea {
-                      id: favMouse
-                      anchors.fill: parent
-                      hoverEnabled: true
-                      cursorShape: Qt.PointingHandCursor
-                      onClicked: root.playStation(favRow.modelData)
-                    }
-                  }
-                }
-              }
-
-              // Own section, Expand-only, collapses entirely (separator
-              // included) until the first play — a listener who's never
-              // played anything has nothing to show here yet.
-              Column {
-                width: parent.width
-                spacing: Style.space(4)
-                visible: root.history.length > 0
-
-                PanelSeparator { foreground: root.bar.foreground }
-                PanelSectionHeader { text: "ИСТОРИЯ"; foreground: root.bar.foreground }
-
-                // Fixed height, capped at historyVisibleRows — scrolls
-                // internally past that (same clip-and-flick shape as the
-                // main station list, no explicit scrollbar there either)
-                // instead of growing the whole left column as History
-                // fills up toward maxHistory.
-                ListView {
-                  id: historyList
-                  width: parent.width
-                  height: Math.min(count, root.historyVisibleRows) * (Style.space(28) + spacing) - spacing
-                  clip: true
-                  spacing: Style.space(2)
-                  boundsBehavior: Flickable.StopAtBounds
-                  model: root.history
-
-                  delegate: Rectangle {
-                    id: historyRow
-                    required property var modelData
-                    width: historyList.width
-                    height: Style.space(28)
-                    radius: Style.cornerRadius
-                    color: historyMouse.containsMouse
-                      ? Style.hoverFillFor(root.bar.foreground, Color.accent)
-                      : "transparent"
-
-                    Text {
-                      anchors.left: parent.left
-                      anchors.right: parent.right
-                      anchors.verticalCenter: parent.verticalCenter
-                      anchors.leftMargin: Style.space(6)
-                      anchors.rightMargin: Style.space(6)
-                      text: historyRow.modelData.name
-                      color: root.bar.foreground
-                      font.family: root.bar.fontFamily
-                      font.pixelSize: Style.font.bodySmall
-                      elide: Text.ElideRight
-                    }
-
-                    MouseArea {
-                      id: historyMouse
-                      anchors.fill: parent
-                      hoverEnabled: true
-                      cursorShape: Qt.PointingHandCursor
-                      onClicked: root.playStation(historyRow.modelData)
-                    }
-                  }
-                }
-              }
-
-              PanelSeparator { foreground: root.bar.foreground }
-            }
+            Collection { width: controls.inner; starred: true; visible: !root.compact }
+            Collection { width: controls.inner; starred: false; visible: !root.compact }
           }
         }
-
         Rectangle {
-          id: columnDivider
-          visible: !state.compactView
-          width: 1
-          color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.12)
-          anchors.left: leftColumn.right
-          anchors.leftMargin: Style.space(8)
-          anchors.top: parent.top
-          anchors.bottom: parent.bottom
+          id: divider
+          visible: !root.compact
+          anchors.left: left.right; anchors.top: topStrip.bottom; anchors.bottom: parent.bottom
+          width: 1; color: root.lineColor
         }
-
-        // ---------- Right pane: stations get the whole rest of the panel ----------
-        // Hidden entirely in Compact — see docs/expand-compact-view-research.md.
         Item {
-          id: rightPane
-          visible: !state.compactView
-          anchors.left: columnDivider.right
-          anchors.leftMargin: Style.space(8)
-          anchors.right: parent.right
-          anchors.top: parent.top
-          anchors.bottom: parent.bottom
-
-          // ---------- Поиск над списком станций ----------
-          PanelSectionHeader {
-            id: searchHeader
-            text: "ПОИСК ПО НАЗВАНИЮ"
-            foreground: root.bar.foreground
-            anchors.top: parent.top
-            anchors.left: parent.left
-            anchors.right: parent.right
+          id: directory
+          visible: !root.compact
+          anchors.left: divider.right; anchors.right: parent.right
+          anchors.top: topStrip.bottom; anchors.bottom: parent.bottom
+          anchors.margins: deck.inset
+          Readout {
+            id: catalog
+            width: parent.width; height: Style.space(18)
+            text: "04 / "+strings.t("stations")
+            font.bold: true
+            Readout {
+              anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+              text: String(stationsModel.count).padStart(3,"0")+" / "+root.staticStations.length
+              color: root.lime
+            }
           }
-
           TextField {
             id: nameField
-            anchors.top: searchHeader.bottom
-            anchors.topMargin: Style.space(8)
-            anchors.left: parent.left
-            anchors.right: parent.right
-            placeholderText: "Название станции…"
-            foreground: root.bar.foreground
+            width: parent.width
+            anchors.top: catalog.bottom; anchors.topMargin: Style.space(9)
+            height: Style.space(32)
+            maximumLength: 160
+            placeholderText: strings.t("search")
+            foreground: root.paper; accent: root.lime; placeholderTextColor: root.muted
+            font.family: "monospace"; font.pixelSize: Style.space(12)
+            background: Rectangle {
+              color: root.ink
+              border.color: nameField.activeFocus ? root.lime : root.muted
+            }
+            Keys.onEscapePressed: { clear(); keyCatcher.forceActiveFocus() }
             onTextChanged: {
               root.nameQuery = text
               nameSearchTimer.restart()
             }
           }
-
-          Text {
-            id: matchingText
-            anchors.top: nameField.bottom
-            anchors.topMargin: Style.space(6)
-            anchors.left: parent.left
-            anchors.right: parent.right
-            visible: root.nameQuery.trim() !== ""
-            text: "Найдено по «" + root.nameQuery.trim() + "»"
-            color: Qt.darker(root.bar.foreground, 1.4)
-            font.family: root.bar.fontFamily
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
+          Readout {
+            visible: stationsModel.count===0
+            anchors.centerIn: parent
+            text: strings.t("noResults"); color: root.muted
           }
-
-          PanelSectionHeader {
-            id: stationsHeader
-            text: "СТАНЦИИ"
-            foreground: root.bar.foreground
-            anchors.top: matchingText.bottom
-            anchors.topMargin: Style.space(10)
-            anchors.left: parent.left
-            anchors.right: parent.right
-          }
-
-          Text {
-            id: noStationsText
-            anchors.top: stationsHeader.bottom
-            anchors.topMargin: Style.space(8)
-            anchors.left: parent.left
-            anchors.right: parent.right
-            visible: stationsModel.count === 0
-            text: "Ничего не найдено — попробуй другое название."
-            color: root.bar.foreground
-            opacity: 0.6
-            font.family: root.bar.fontFamily
-            font.pixelSize: Style.font.bodySmall
-          }
-
-          // Fills every remaining pixel down to the bottom of the panel.
           ListView {
             id: stationsList
-            anchors.top: stationsHeader.bottom
-            anchors.topMargin: Style.space(8)
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.bottom: parent.bottom
-            visible: stationsModel.count > 0
+            anchors.top: nameField.bottom; anchors.topMargin: Style.space(10)
+            anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
             clip: true
-            spacing: Style.space(2)
             model: stationsModel
-
+            boundsBehavior: Flickable.StopAtBounds
             delegate: Rectangle {
-              id: row
+              id: stationRow
+              required property int index
               required property string uuid
               required property string name
               required property string playUrl
@@ -1534,115 +1344,52 @@ finally:
               required property int bitrate
               required property string tags
               required property string homepage
-
-              width: stationsList.width
-              height: Style.space(44)
-              radius: Style.cornerRadius
-              color: rowMouse.containsMouse
-                ? Style.hoverFillFor(root.bar.foreground, Color.accent)
-                : (state.stationUuid === row.uuid ? Style.selectedFillFor(root.bar.foreground, Color.accent) : "transparent")
-
-              // Row-wide click target underneath everything else, so the
-              // star button (declared last, on top) can claim clicks in its
-              // own smaller area first.
+              readonly property bool current: radioState.playing && radioState.stationUuid===uuid
+              width: stationsList.width; height: Style.space(42)
+              color: current ? root.lime : hit.containsMouse ? root.hoverFill : index%2 ? root.stripe : root.ink
               MouseArea {
-                id: rowMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.playStation(row)
+                id: hit
+                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                onClicked: root.playStation(stationRow)
               }
-
+              Readout {
+                id: serial
+                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(38); horizontalAlignment: Text.AlignHCenter
+                color: stationRow.current ? root.accentText : root.muted
+                text: stationRow.current ? (root.paused ? "Ⅱ" : "▶") : String(stationRow.index+1).padStart(3,"0")
+                font.pixelSize: Style.space(11)
+              }
               Column {
-                anchors.left: parent.left
-                anchors.right: homepageButton.visible ? homepageButton.left : parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.leftMargin: Style.space(10)
-                anchors.rightMargin: Style.space(6)
-                spacing: Style.space(1)
-
-                Text {
-                  width: parent.width
-                  text: row.name
-                  color: root.bar.foreground
-                  font.family: root.bar.fontFamily
-                  font.pixelSize: Style.font.body
-                  elide: Text.ElideRight
+                anchors.left: serial.right; anchors.right: link.left; anchors.verticalCenter: parent.verticalCenter
+                anchors.rightMargin: Style.space(5)
+                Readout {
+                  width: parent.width; text: stationRow.name; font.bold: true
+                  color: stationRow.current ? root.accentText : root.paper
+                  font.pixelSize: Style.space(13)
                 }
-
-                Text {
-                  width: parent.width
-                  text: [row.tags, row.codec, row.bitrate ? row.bitrate + "kbps" : ""].filter(function(s) { return s }).join(" · ")
-                  color: Qt.darker(root.bar.foreground, 1.4)
-                  font.family: root.bar.fontFamily
-                  font.pixelSize: Style.font.caption
-                  elide: Text.ElideRight
+                Readout {
+                  width: parent.width; text: stationRow.tags
+                  font.pixelSize: Style.space(11)
+                  color: stationRow.current ? root.accentText : root.muted
                 }
               }
-
-              // Absent for a station with no homepage (row.homepage is
-              // already "" for anything that wasn't a valid http(s) URL —
-              // see applyFilter's own scheme check). The name/caption
-              // Column branches on this visibility to reflow into the
-              // freed space.
-              Text {
-                id: homepageButton
-                visible: row.homepage !== ""
-                text: "🔗"
-                color: Qt.darker(root.bar.foreground, 1.4)
-                font.family: root.bar.fontFamily
-                font.pixelSize: Style.font.body
-                width: Style.space(20)
-                horizontalAlignment: Text.AlignHCenter
-                anchors.right: starButton.left
-                anchors.rightMargin: Style.space(6)
-                anchors.verticalCenter: parent.verticalCenter
-
-                // Same split-the-gap shape as starButton below: expands
-                // less toward starButton (its only neighbor) than on every
-                // other side.
-                MouseArea {
-                  anchors.top: parent.top
-                  anchors.bottom: parent.bottom
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.topMargin: -Style.space(6)
-                  anchors.bottomMargin: -Style.space(6)
-                  anchors.leftMargin: -Style.space(6)
-                  anchors.rightMargin: -Style.space(3)
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: Qt.openUrlExternally(row.homepage)
-                }
+              Pad {
+                id: link
+                anchors.right: star.left; anchors.verticalCenter: parent.verticalCenter
+                width: stationRow.homepage ? Style.space(29) : 0
+                visible: width>0
+                label: "↗"; hint: strings.t("site"); flat: !stationRow.current; tint: root.cyan
+                onClicked: Qt.openUrlExternally(stationRow.homepage)
               }
-
-              Text {
-                id: starButton
-                text: root.isFavorite(row.uuid) ? "󰓎" : "󰓒"
-                color: root.isFavorite(row.uuid) ? Color.accent : Qt.darker(root.bar.foreground, 1.4)
-                font.family: root.bar.fontFamily
-                font.pixelSize: Style.font.body
-                anchors.right: parent.right
-                anchors.rightMargin: Style.space(10)
-                anchors.verticalCenter: parent.verticalCenter
-
-                // Mirrors homepageButton's MouseArea above: expands less
-                // toward homepageButton (its only neighbor) than on every
-                // other side, so the two hit-areas meet rather than
-                // overlap.
-                MouseArea {
-                  anchors.top: parent.top
-                  anchors.bottom: parent.bottom
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.topMargin: -Style.space(6)
-                  anchors.bottomMargin: -Style.space(6)
-                  anchors.leftMargin: -Style.space(3)
-                  anchors.rightMargin: -Style.space(6)
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.toggleFavorite(row)
-                }
+              Pad {
+                id: star
+                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(29); flat: !stationRow.current
+                readonly property bool saved: root.isFavorite(stationRow.uuid)
+                label: saved ? "★" : "☆"; tint: saved ? root.lime : root.paper
+                hint: saved ? strings.t("remove") : strings.t("save")
+                onClicked: root.toggleFavorite(stationRow)
               }
             }
           }
